@@ -9,6 +9,7 @@ import java.util.UUID;
 import org.hibernate.annotations.CreationTimestamp;
 
 import com.hex.hex_backend.domain.enums.RoomStatus;
+import com.hex.hex_backend.domain.enums.ScanDifficulty;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -66,6 +67,38 @@ public class Room {
 
     public void setTargetHexes(List<String> hexes) {
         this.targetHexesRaw = (hexes == null || hexes.isEmpty()) ? null : String.join(",", hexes);
+    }
+
+    // Ajustes de partida elegidos por el Host en AJUSTES.EXE y fijados al
+    // hacer /start (ver RoomService.startGame). Viven en la sala y no en el
+    // cliente porque el score se calcula server-side: hasta un jugador que
+    // se reconecta a mitad de ronda y nunca vio la pantalla de ajustes tiene
+    // que puntuar bajo el mismo régimen que el resto.
+    //
+    // Las dos columnas son nullable a propósito, aunque el juego siempre les
+    // dé un valor: con ddl-auto:update, agregar una columna NOT NULL sin
+    // default a una tabla que ya tiene filas falla al arrancar. Las salas
+    // viejas quedan con NULL y los getters de abajo lo normalizan.
+    @Enumerated(EnumType.STRING)
+    @Column(name = "difficulty", length = 16)
+    @Getter(AccessLevel.NONE)
+    private ScanDifficulty difficulty;
+
+    // true: una toma nueva sobre un casillero ya lleno solo pisa a la
+    // anterior si puntúa MEJOR (se conserva la mejor marca del jugador).
+    // false: la toma nueva siempre reemplaza, puntúe mejor o peor. Importa
+    // desde que el jugador puede repetir un casillero a propósito desde el
+    // Scanner — ver RoomService.submitPhoto.
+    @Column(name = "keep_best_photo")
+    @Getter(AccessLevel.NONE)
+    private Boolean keepBestPhoto;
+
+    public ScanDifficulty getDifficulty() {
+        return difficulty == null ? ScanDifficulty.NORMAL : difficulty;
+    }
+
+    public boolean isKeepBestPhoto() {
+        return keepBestPhoto == null || keepBestPhoto;
     }
 
     @Column(name = "ends_at")

@@ -4,6 +4,7 @@ import com.hex.hex_backend.domain.entity.GridPhoto;
 import com.hex.hex_backend.domain.entity.Player;
 import com.hex.hex_backend.domain.entity.Room;
 import com.hex.hex_backend.domain.enums.RoomStatus;
+import com.hex.hex_backend.domain.enums.ScanDifficulty;
 import lombok.Data;
 
 import java.math.BigDecimal;
@@ -22,6 +23,13 @@ public class RoomStateResponse {
     private List<PlayerDto> players;
     private List<PhotoDto> photos;
     private UUID hostPlayerId;
+    // Ajustes vigentes de la partida (ver Room). Viajan dentro del estado
+    // para que cualquier cliente pueda explicar lo que muestra sin adivinar:
+    // el Scanner avisa distinto al repetir un casillero según
+    // conservar-la-mejor esté prendido o no, y el panel del Host los
+    // recupera tal cual tras un refresh en vez de caer al default local.
+    private ScanDifficulty difficulty;
+    private boolean keepBestPhoto;
 
     public static RoomStateResponse fromEntity(Room room, List<Player> players, List<GridPhoto> photos) {
         RoomStateResponse response = new RoomStateResponse();
@@ -44,6 +52,8 @@ public class RoomStateResponse {
         response.setPlayers(playerDtos);
         response.setPhotos(photos.stream().map(PhotoDto::fromEntity).toList());
         response.setHostPlayerId(room.getHostPlayerId());
+        response.setDifficulty(room.getDifficulty());
+        response.setKeepBestPhoto(room.isKeepBestPhoto());
         return response;
     }
 }

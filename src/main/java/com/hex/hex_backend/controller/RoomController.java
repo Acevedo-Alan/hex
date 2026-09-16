@@ -2,13 +2,14 @@ package com.hex.hex_backend.controller;
 
 import com.hex.hex_backend.domain.dto.JoinRoomRequest;
 import com.hex.hex_backend.domain.dto.PhotoDto;
+import com.hex.hex_backend.domain.dto.PhotoSubmitResponse;
 import com.hex.hex_backend.domain.dto.PhotoUploadRequest;
 import com.hex.hex_backend.domain.dto.PlayerDto;
 import com.hex.hex_backend.domain.dto.RoomStateResponse;
-import com.hex.hex_backend.domain.entity.GridPhoto;
 import com.hex.hex_backend.domain.entity.Player;
 import com.hex.hex_backend.domain.entity.Room;
 import com.hex.hex_backend.domain.enums.RoomStatus;
+import com.hex.hex_backend.domain.enums.ScanDifficulty;
 import com.hex.hex_backend.exception.InvalidRoomStateException;
 import com.hex.hex_backend.exception.RateLimitExceededException;
 import com.hex.hex_backend.exception.ResourceNotFoundException;
@@ -32,6 +33,7 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 @RestController
@@ -269,10 +271,16 @@ public ResponseEntity<SseEmitter> spectate(@PathVariable String roomCode, HttpSe
     public ResponseEntity<RoomStateResponse> startGame(@PathVariable String roomCode,
             @RequestParam UUID playerId,
             @RequestParam(required = false) Integer timeLimitMinutes,
+            // Los tres ajustes de AJUSTES.EXE viajan acá y no en el create:
+            // el Host los puede tocar hasta el momento de arrancar. Todos
+            // opcionales — un cliente viejo que no los manda deja los que ya
+            // tenga la sala (ver RoomService.startGame).
+            @RequestParam(required = false) ScanDifficulty difficulty,
+            @RequestParam(required = false) Boolean keepBestPhoto,
             HttpServletRequest httpRequest) {
         requireOwnership(httpRequest, playerId);
 
-        Room room = roomService.startGame(roomCode, playerId, timeLimitMinutes);
+        Room room = roomService.startGame(roomCode, playerId, timeLimitMinutes, difficulty, keepBestPhoto);
         RoomStateResponse response = RoomStateResponse.fromEntity(
                 room,
                 playerRepository.findByRoomId(room.getId()),
@@ -324,7 +332,7 @@ public ResponseEntity<SseEmitter> spectate(@PathVariable String roomCode, HttpSe
     }
 
     @PostMapping("/{roomCode}/photos")
-public ResponseEntity<PhotoDto> submitPhoto(@PathVariable String roomCode,
+public ResponseEntity<PhotoSubmitResponse> submitPhoto(@PathVariable String roomCode,
             @RequestBody PhotoUploadRequest request, HttpServletRequest httpRequest) {
         requireOwnership(httpRequest, request.getPlayerId());
 
@@ -332,26 +340,57 @@ public ResponseEntity<PhotoDto> submitPhoto(@PathVariable String roomCode,
             throw new RateLimitExceededException();
         }
 
-        GridPhoto photo = roomService.submitPhoto(
+        RoomService.PhotoSubmission submission = roomService.submitPhoto(
                 roomCode,
                 request.getPlayerId(),
                 request.getSlotIndex(),
                 request.getImageBase64());
 
-        PhotoDto photoDto = PhotoDto.fromEntity(photo);
-        sseService.broadcastToRoom(roomCode, "PHOTO_UPLOADED", photoDto);
+        // Una toma rechazada por conservar-la-mejor (ver RoomService) no
+        // cambió nada del estado de la sala: no se subió imagen nueva, el
+        // casillero sigue con la foto de antes y el score total del jugador
+        // es el mismo. Broadcastear igual sería mandarle a los otros ocho un
+        // PHOTO_UPLOADED que no actualiza nada. Solo se avisa si entró.
+        if (submission.accepted()) {
+            sseService.broadcastToRoom(roomCode, "PHOTO_UPLOADED", PhotoDto.fromEntity(submission.photo()));
 
-        // Si esa foto hizo que la sala se completara (ej. único jugador termina su última casilla),
-        // avisamos el nuevo estado para que el frontend redirija solo al podio.
-        Room room = roomRepository.findByRoomCode(roomCode).orElseThrow(ResourceNotFoundException::new);
-        if (room.getStatus() == RoomStatus.COMPLETED) {
-            RoomStateResponse response = RoomStateResponse.fromEntity(
-                    room,
-                    playerRepository.findByRoomId(room.getId()),
-                    gridPhotoRepository.findByRoomId(room.getId()));
-            sseService.broadcastToRoom(roomCode, "GAME_STATE", response);
+            // Si esa foto hizo que la sala se completara (ej. único jugador termina su última casilla),
+            // avisamos el nuevo estado para que el frontend redirija solo al podio.
+            Room room = roomRepository.findByRoomCode(roomCode).orElseThrow(ResourceNotFoundException::new);
+            if (room.getStatus() == RoomStatus.COMPLETED) {
+                RoomStateResponse response = RoomStateResponse.fromEntity(
+                        room,
+                        playerRepository.findByRoomId(room.getId()),
+                        gridPhotoRepository.findByRoomId(room.getId()));
+                sseService.broadcastToRoom(roomCode, "GAME_STATE", response);
+            }
         }
 
-        return ResponseEntity.ok(photoDto);
+        return ResponseEntity.ok(PhotoSubmitResponse.fromSubmission(submission));
+    }
+
+    /**
+     * El Host echa a un jugador de la waiting room. La cookie tiene que ser
+     * la del Host (requesterId), no la del jugador que se va — es la
+     * diferencia con el resto de los endpoints, donde quien hace la acción es
+     * el dueño del playerId de la URL.
+     */
+    @DeleteMapping("/{roomCode}/players/{playerId}")
+    public ResponseEntity<RoomStateResponse> kickPlayer(@PathVariable String roomCode,
+            @PathVariable UUID playerId,
+            @RequestParam UUID requesterId,
+            HttpServletRequest httpRequest) {
+        requireOwnership(httpRequest, requesterId);
+
+        RoomStateResponse response = roomService.kickPlayer(roomCode, playerId, requesterId);
+
+        // Primero al que echamos (por su stream, que además se cierra), y
+        // después al resto: si fuera al revés, el broadcast general le
+        // llegaría también al expulsado —todavía suscripto— y su UI
+        // procesaría un GAME_STATE de una sala en la que ya no está.
+        sseService.sendToPlayerAndClose(roomCode, playerId, "KICKED", Map.of("roomCode", roomCode));
+        sseService.broadcastToRoom(roomCode, "GAME_STATE", response);
+
+        return ResponseEntity.ok(response);
     }
 }

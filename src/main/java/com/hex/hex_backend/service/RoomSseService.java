@@ -61,6 +61,39 @@ public class RoomSseService {
         return emitter;
     }
 
+    /**
+     * Manda un evento a UN jugador puntual y le cierra el stream. Es lo que
+     * necesita el kick del Host: el resto de la sala se entera por el
+     * GAME_STATE de siempre, pero al que echaron hay que avisarle a él solo,
+     * porque el evento es sobre él (y porque su sesión deja de ser válida en
+     * el mismo instante).
+     *
+     * Cerrar el emitter acá es a propósito: sin eso, el cliente se queda con
+     * un EventSource abierto contra una sala en la que su Player ya no
+     * existe, y recién se entera al próximo reintento — que además le llega
+     * como FATAL_ERROR genérico ("la sala ya no existe"), que no es lo que
+     * pasó. El complete() dispara el onCompletion registrado en subscribe(),
+     * cuyo handleDisconnect ya es idempotente si el jugador no está más.
+     */
+    public void sendToPlayerAndClose(String roomCode, UUID playerId, String eventName, Object data) {
+        Map<UUID, SseEmitter> emitters = roomEmitters.get(roomCode);
+        if (emitters == null) return;
+
+        SseEmitter emitter = emitters.get(playerId);
+        if (emitter == null) return;
+
+        try {
+            emitter.send(SseEmitter.event().name(eventName).data(data));
+            emitter.complete();
+        } catch (IOException e) {
+            // Ya no estaba del otro lado — se va a limpiar solo por el
+            // onError/onCompletion de subscribe().
+            emitter.completeWithError(e);
+        } finally {
+            removeEmitter(roomCode, playerId);
+        }
+    }
+
     public void broadcastToRoom(String roomCode, String eventName, Object data) {
         Map<UUID, SseEmitter> emitters = roomEmitters.get(roomCode);
         if (emitters == null || emitters.isEmpty()) {

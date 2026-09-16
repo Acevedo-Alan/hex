@@ -1,5 +1,6 @@
 package com.hex.hex_backend.service;
 
+import com.hex.hex_backend.domain.enums.ScanDifficulty;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -10,10 +11,29 @@ public class ColorMathService {
 
     private static final double MAX_DISTANCE = 441.6729559300637;
 
+    // Umbral a partir del cual el score se "suaviza" hacia 100 (ver abajo):
+    // acercarse el último tramo es lo más difícil de todo, así que ese tramo
+    // se premia en vez de castigarlo linealmente.
+    private static final double NORMAL_SMOOTHING_THRESHOLD = 88.0;
+    private static final double CASUAL_SMOOTHING_THRESHOLD = 80.0;
+
+    // CASUAL divide la distancia real antes de convertirla en score: estar a
+    // 100 de distancia puntúa como si estuvieras a ~74. No es un bonus plano
+    // sumado al final (eso rompería el tope de 100 y aplastaría la
+    // diferencia entre una toma buena y una excelente) — es la misma curva,
+    // más perdonadora en todo el rango.
+    private static final double CASUAL_TOLERANCE_FACTOR = 1.35;
+
     public BigDecimal calculateMatchScore(int[] targetRgb, int[] photoRgb) {
+        return calculateMatchScore(targetRgb, photoRgb, ScanDifficulty.NORMAL);
+    }
+
+    public BigDecimal calculateMatchScore(int[] targetRgb, int[] photoRgb, ScanDifficulty difficulty) {
         if (targetRgb.length != 3 || photoRgb.length != 3) {
             throw new IllegalArgumentException("RGB arrays must have exactly 3 elements.");
         }
+
+        ScanDifficulty mode = difficulty == null ? ScanDifficulty.NORMAL : difficulty;
 
         double distance = Math.sqrt(
             Math.pow(targetRgb[0] - photoRgb[0], 2) +
@@ -21,10 +41,17 @@ public class ColorMathService {
             Math.pow(targetRgb[2] - photoRgb[2], 2)
         );
 
-        double rawScore = (1 - (distance / MAX_DISTANCE)) * 100;
-        double finalScore = rawScore;
+        if (mode == ScanDifficulty.CASUAL) {
+            distance = distance / CASUAL_TOLERANCE_FACTOR;
+        }
 
-        if (rawScore >= 88.0) {
+        double rawScore = (1 - (distance / MAX_DISTANCE)) * 100;
+        double threshold = mode == ScanDifficulty.CASUAL
+                ? CASUAL_SMOOTHING_THRESHOLD
+                : NORMAL_SMOOTHING_THRESHOLD;
+        double finalScore;
+
+        if (rawScore >= threshold) {
             double smoothedScore = rawScore + ((100.0 - rawScore) * 0.5);
             finalScore = Math.min(100.0, smoothedScore);
         } else {
