@@ -218,8 +218,8 @@ ResponseCookie cookie = ResponseCookie.from(SessionTokenService.COOKIE_NAME, ses
                 throw new ResourceNotFoundException();
             }
 
-            // handleReconnect tira RoomExpiredException si la sala ya está
-            // COMPLETED o pasó su TTL — tiene que quedar dentro de este
+            // handleReconnect tira RoomExpiredException si la sala pasó su
+            // TTL — tiene que quedar dentro de este
             // mismo try para caer en subscribeWithImmediateError() en vez
             // de reventar como 500 (ver comentario de arriba).
             reconnectResult = roomService.handleReconnect(roomCode, playerId);
@@ -371,6 +371,24 @@ public ResponseEntity<PhotoSubmitResponse> submitPhoto(@PathVariable String room
         }
 
         return ResponseEntity.ok(PhotoSubmitResponse.fromSubmission(submission));
+    }
+
+    /**
+     * El jugador sale por su cuenta. Sin esto el backend solo ve un stream que
+     * se corta, y le guardaría el lugar durante el margen de reconexión.
+     * Idempotente: si ya no estaba, responde 204 igual.
+     */
+    @PostMapping("/{roomCode}/leave")
+    public ResponseEntity<Void> leaveRoom(@PathVariable String roomCode,
+            @RequestParam UUID playerId, HttpServletRequest httpRequest) {
+        requireOwnership(httpRequest, playerId);
+
+        sseService.close(roomCode, playerId);
+        RoomStateResponse updated = roomService.leaveRoom(roomCode, playerId);
+        if (updated != null) {
+            sseService.broadcastToRoom(roomCode, "GAME_STATE", updated);
+        }
+        return ResponseEntity.noContent().build();
     }
 
     /**

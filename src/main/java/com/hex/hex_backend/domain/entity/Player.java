@@ -1,9 +1,12 @@
 package com.hex.hex_backend.domain.entity;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.UUID;
 
 import org.hibernate.annotations.CreationTimestamp;
+
+import com.fasterxml.jackson.annotation.JsonIgnore;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -34,6 +37,15 @@ public class Player {
     private boolean ready = false;
     @Column(nullable = false)
     private boolean connected = true;
+
+    // Cuándo se cortó su stream; null mientras está conectado. En la sala de
+    // espera define el margen antes de sacarlo (ver
+    // RoomService.removeStaleWaitingPlayers). Nullable porque ddl-auto:update
+    // no puede agregar una columna NOT NULL a una tabla con filas. JsonIgnore
+    // porque /join devuelve esta entidad tal cual.
+    @JsonIgnore
+    @Column(name = "disconnected_at")
+    private Instant disconnectedAt;
 
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "room_id", nullable = false)

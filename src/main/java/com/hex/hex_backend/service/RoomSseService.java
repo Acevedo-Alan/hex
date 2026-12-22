@@ -8,6 +8,8 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Service
 public class RoomSseService {
@@ -19,12 +21,25 @@ public class RoomSseService {
         // Timeout largo (ej. 30 minutos) ya que la partida dura poco.
         SseEmitter emitter = new SseEmitter(1800000L);
         
-        roomEmitters.computeIfAbsent(roomCode, k -> new ConcurrentHashMap<>()).put(playerId, emitter);
+        // Limpieza estricta para evitar Memory Leaks si el usuario cierra la
+        // pestaña de golpe. Solo cuenta como desconexión si este emitter seguía
+        // siendo el vigente: al volver de segundo plano el cliente abre un
+        // stream nuevo, y el viejo recién muere (y avisa) varios segundos
+        // después. Sin ese chequeo, el viejo daba de baja al nuevo.
+        Runnable onClosed = () -> {
+            if (removeEmitter(roomCode, playerId, emitter)) {
+                onDisconnect.run();
+            }
+        };
+        emitter.onCompletion(onClosed);
+        emitter.onTimeout(onClosed);
+        emitter.onError(e -> onClosed.run());
 
-        // Limpieza estricta para evitar Memory Leaks si el usuario cierra la pestaña de golpe
-        emitter.onCompletion(() -> { removeEmitter(roomCode, playerId); onDisconnect.run(); });
-        emitter.onTimeout(() -> { removeEmitter(roomCode, playerId); onDisconnect.run(); });
-        emitter.onError((e) -> { removeEmitter(roomCode, playerId); onDisconnect.run(); });
+        SseEmitter previous = register(roomCode, playerId, emitter);
+        if (previous != null) {
+            // Ya no es el vigente, así que cerrarlo no dispara onDisconnect.
+            previous.complete();
+        }
 
         try {
             // Bug conocido de Safari/iOS: WebKit bufferea agresivamente la
@@ -36,10 +51,24 @@ public class RoomSseService {
             // SNAPSHOT INICIAL: Mandamos el estado actual al conectarse (Soporta F5/Refrescos)
             emitter.send(SseEmitter.event().name("GAME_STATE").data(initialSnapshot));
         } catch (IOException e) {
-            removeEmitter(roomCode, playerId);
+            removeEmitter(roomCode, playerId, emitter);
         }
 
         return emitter;
+    }
+
+    public boolean isConnected(String roomCode, UUID playerId) {
+        Map<UUID, SseEmitter> emitters = roomEmitters.get(roomCode);
+        return emitters != null && emitters.containsKey(playerId);
+    }
+
+    /** Cierra el stream de un jugador que se va por su cuenta, sin avisar desconexión. */
+    public void close(String roomCode, UUID playerId) {
+        Map<UUID, SseEmitter> emitters = roomEmitters.get(roomCode);
+        SseEmitter emitter = emitters == null ? null : emitters.get(playerId);
+        if (emitter != null && removeEmitter(roomCode, playerId, emitter)) {
+            emitter.complete();
+        }
     }
 
     // Para cuando la sesión/sala/jugador no son válidos: en vez de dejar que
@@ -73,8 +102,7 @@ public class RoomSseService {
      * un EventSource abierto contra una sala en la que su Player ya no
      * existe, y recién se entera al próximo reintento — que además le llega
      * como FATAL_ERROR genérico ("la sala ya no existe"), que no es lo que
-     * pasó. El complete() dispara el onCompletion registrado en subscribe(),
-     * cuyo handleDisconnect ya es idempotente si el jugador no está más.
+     * pasó.
      */
     public void sendToPlayerAndClose(String roomCode, UUID playerId, String eventName, Object data) {
         Map<UUID, SseEmitter> emitters = roomEmitters.get(roomCode);
@@ -83,15 +111,14 @@ public class RoomSseService {
         SseEmitter emitter = emitters.get(playerId);
         if (emitter == null) return;
 
+        // Antes de cerrarlo, para que el cierre no cuente como desconexión.
+        removeEmitter(roomCode, playerId, emitter);
         try {
             emitter.send(SseEmitter.event().name(eventName).data(data));
             emitter.complete();
-        } catch (IOException e) {
-            // Ya no estaba del otro lado — se va a limpiar solo por el
-            // onError/onCompletion de subscribe().
+        } catch (IOException | IllegalStateException e) {
+            // Ya no estaba del otro lado.
             emitter.completeWithError(e);
-        } finally {
-            removeEmitter(roomCode, playerId);
         }
     }
 
@@ -104,10 +131,11 @@ public class RoomSseService {
         emitters.forEach((playerId, emitter) -> {
             try {
                 emitter.send(SseEmitter.event().name(eventName).data(data));
-            } catch (IOException e) {
-                // Si falla el envío (ej. perdió señal WiFi), limpiamos el emitter muerto
+            } catch (IOException | IllegalStateException e) {
+                // Si falla el envío (ej. perdió señal WiFi) lo cerramos, y no
+                // lo sacamos del mapa acá: de eso se encarga su callback, que
+                // además tiene que avisar la desconexión.
                 emitter.completeWithError(e);
-                removeEmitter(roomCode, playerId);
             }
         });
     }
@@ -122,18 +150,30 @@ public class RoomSseService {
                 emitter.send(SseEmitter.event().comment("ping"));
             } catch (IOException | IllegalStateException e) {
                 emitter.completeWithError(e);
-                removeEmitter(roomCode, playerId);
             }
         }));
     }
 
-    private void removeEmitter(String roomCode, UUID playerId) {
-        Map<UUID, SseEmitter> emitters = roomEmitters.get(roomCode);
-        if (emitters != null) {
-            emitters.remove(playerId);
-            if (emitters.isEmpty()) {
-                roomEmitters.remove(roomCode);
-            }
-        }
+    // Alta y baja van por compute() para que sean atómicas por sala: si no, un
+    // alta podía caer en un mapa interno que otra baja estaba descartando por
+    // vacío, y ese stream no recibía ningún evento más.
+    private SseEmitter register(String roomCode, UUID playerId, SseEmitter emitter) {
+        AtomicReference<SseEmitter> previous = new AtomicReference<>();
+        roomEmitters.compute(roomCode, (code, emitters) -> {
+            Map<UUID, SseEmitter> target = emitters == null ? new ConcurrentHashMap<>() : emitters;
+            previous.set(target.put(playerId, emitter));
+            return target;
+        });
+        return previous.get();
+    }
+
+    /** Devuelve false si ese emitter ya no era el vigente del jugador. */
+    private boolean removeEmitter(String roomCode, UUID playerId, SseEmitter emitter) {
+        AtomicBoolean removed = new AtomicBoolean(false);
+        roomEmitters.computeIfPresent(roomCode, (code, emitters) -> {
+            removed.set(emitters.remove(playerId, emitter));
+            return emitters.isEmpty() ? null : emitters;
+        });
+        return removed.get();
     }
 }

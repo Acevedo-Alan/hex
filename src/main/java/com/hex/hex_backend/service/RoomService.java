@@ -21,11 +21,13 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import javax.imageio.ImageIO;
@@ -34,6 +36,8 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.util.Base64;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -164,24 +168,18 @@ public class RoomService {
 
         List<Player> players = playerRepository.findByRoomId(room.getId());
 
-        // Mismo criterio que handleDisconnect en una sala WAITING: quien
-        // terminó desconectado se saca de la sala en vez de arrastrarlo a la
-        // revancha — no podría marcarse "ready" y dejaría el lobby trabado
-        // para siempre. Si el host estaba entre ellos, le pasamos la posta
-        // al jugador conectado más antiguo (en la práctica no debería pasar,
-        // porque quien llama a este método ya es el host y por lo tanto
-        // está conectado).
+        // Quien terminó desconectado se saca de la sala en vez de arrastrarlo
+        // a la revancha — no podría marcarse "ready" y dejaría el lobby
+        // trabado. Con el mismo margen que en la sala de espera: el que salió
+        // un momento a compartir su grilla entra igual, y si no vuelve lo saca
+        // removeStaleWaitingPlayers. El host no se toca: es quien está
+        // llamando a este método.
+        Instant graceThreshold = Instant.now().minus(WAITING_GRACE);
         for (Player p : players) {
-            if (!p.isConnected()) {
-                boolean wasHost = p.getId().equals(room.getHostPlayerId());
+            boolean goneForGood = !p.isConnected()
+                    && (p.getDisconnectedAt() == null || p.getDisconnectedAt().isBefore(graceThreshold));
+            if (goneForGood && !p.getId().equals(room.getHostPlayerId())) {
                 playerRepository.delete(p);
-                if (wasHost) {
-                    UUID newHostId = playerRepository
-                            .findFirstByRoomIdAndIdNotOrderByCreatedAtAsc(room.getId(), p.getId())
-                            .map(Player::getId)
-                            .orElse(null);
-                    room.setHostPlayerId(newHostId);
-                }
             }
         }
 
@@ -224,30 +222,117 @@ public class RoomService {
             }
         }
     }
+
+    // Cuánto se le guarda el lugar en la sala de espera a quien se le cortó el
+    // stream. Antes se lo borraba al instante, y el caso típico es el Host
+    // saliendo a WhatsApp a mandar el link: iOS corta la conexión y al volver
+    // ya no era jugador de su propia sala.
+    static final Duration WAITING_GRACE = Duration.ofSeconds(60);
+
+    /**
+     * Se cortó el stream de un jugador. Solo lo marca: en WAITING lo borra
+     * removeStaleWaitingPlayers si no vuelve dentro del margen.
+     */
     @Transactional
     public RoomStateResponse handleDisconnect(String roomCode, UUID playerId) {
+        // Ya volvió con otro stream mientras se procesaba el corte.
+        if (sseService.isConnected(roomCode, playerId)) return null;
+
         Room room = roomRepository.findByRoomCode(roomCode).orElse(null);
         if (room == null) return null;
         Player player = playerRepository.findById(playerId).orElse(null);
         if (player == null) return null;
 
-        if (room.getStatus() == RoomStatus.WAITING) {
-            boolean wasHost = playerId.equals(room.getHostPlayerId());
-            playerRepository.delete(player);
+        markDisconnected(player);
+        return stateOf(room);
+    }
 
-            if (wasHost) {
-                UUID newHostId = playerRepository
-                        .findFirstByRoomIdAndIdNotOrderByCreatedAtAsc(room.getId(), playerId)
-                        .map(Player::getId)
-                        .orElse(null);
-                room.setHostPlayerId(newHostId);
-                roomRepository.save(room);
-            }
-        } else {
-            player.setConnected(false);
-            playerRepository.save(player);
+    /**
+     * El jugador tocó "salir". A diferencia de un corte, acá no hay nada que
+     * esperar: en WAITING se va al instante, así no deja un lugar fantasma
+     * trabando el arranque. Devuelve null si ya no estaba.
+     */
+    @Transactional
+    public RoomStateResponse leaveRoom(String roomCode, UUID playerId) {
+        Room room = roomRepository.findByRoomCode(roomCode).orElse(null);
+        Player player = playerRepository.findById(playerId).orElse(null);
+        if (room == null || player == null || !player.getRoom().getId().equals(room.getId())) {
+            return null;
         }
 
+        if (room.getStatus() == RoomStatus.WAITING) {
+            playerRepository.delete(player);
+            if (playerId.equals(room.getHostPlayerId())) {
+                handOverHost(room);
+            }
+        } else {
+            markDisconnected(player);
+        }
+        return stateOf(room);
+    }
+
+    /**
+     * Saca de las salas en espera a quien no volvió dentro del margen. El
+     * estado vive en la base (disconnectedAt) y no en timers en memoria para
+     * que un reinicio del server no deje jugadores fantasma; el initialDelay
+     * les da a todos tiempo de reconectarse después de ese reinicio.
+     */
+    @Scheduled(initialDelay = 60_000, fixedDelay = 10_000)
+    public void removeStaleWaitingPlayers() {
+        Instant threshold = Instant.now().minus(WAITING_GRACE);
+
+        List<RoomStateResponse> updates = txTemplate.execute(status -> {
+            Map<UUID, Room> changed = new LinkedHashMap<>();
+            for (Player p : playerRepository.findByConnectedFalseAndDisconnectedAtBeforeAndRoom_Status(
+                    threshold, RoomStatus.WAITING)) {
+                Room room = p.getRoom();
+                if (sseService.isConnected(room.getRoomCode(), p.getId())) {
+                    // El aviso de corte se cruzó con la reconexión y quedó mal
+                    // marcado: está acá, se corrige en vez de borrarlo.
+                    markConnected(p);
+                } else if (playerRepository.deleteIfStillDisconnected(p.getId(), threshold) == 0) {
+                    continue;
+                }
+                changed.put(room.getId(), room);
+            }
+            changed.values().forEach(room -> {
+                boolean hostStillHere = playerRepository.findByRoomId(room.getId()).stream()
+                        .anyMatch(p -> p.getId().equals(room.getHostPlayerId()));
+                if (!hostStillHere) handOverHost(room);
+            });
+            return changed.values().stream().map(this::stateOf).toList();
+        });
+
+        // Afuera de la transacción: escribir en los streams es I/O de red.
+        updates.forEach(state -> sseService.broadcastToRoom(state.getRoomCode(), "GAME_STATE", state));
+    }
+
+    private void markDisconnected(Player player) {
+        player.setConnected(false);
+        player.setDisconnectedAt(Instant.now());
+        playerRepository.save(player);
+    }
+
+    private void markConnected(Player player) {
+        player.setConnected(true);
+        player.setDisconnectedAt(null);
+        playerRepository.save(player);
+    }
+
+    // El más antiguo, pero prefiriendo a alguien conectado: dentro del margen
+    // puede haber jugadores que no van a volver.
+    private void handOverHost(Room room) {
+        UUID previousHostId = room.getHostPlayerId();
+        room.setHostPlayerId(playerRepository.findByRoomId(room.getId()).stream()
+                .filter(p -> !p.getId().equals(previousHostId))
+                .min(Comparator.comparing(Player::isConnected).reversed()
+                        .thenComparing(Player::getCreatedAt))
+                .map(Player::getId)
+                .orElse(null));
+        roomRepository.save(room);
+    }
+
+    private RoomStateResponse stateOf(Room room) {
         return RoomStateResponse.fromEntity(
                 room,
                 playerRepository.findByRoomId(room.getId()),
@@ -257,9 +342,9 @@ public class RoomService {
     /**
      * El Host echa a un jugador de la sala.
      *
-     * OJO con el caso que esto cubre y el que no: un jugador cuyo stream SSE
-     * se corta limpio en WAITING ya lo borra handleDisconnect solo, sin que
-     * nadie haga nada. Lo que queda trabando la sala es el otro caso — el
+     * OJO con el caso que esto cubre y el que no: a un jugador cuyo stream SSE
+     * se corta en WAITING ya lo saca removeStaleWaitingPlayers solo, pasado el
+     * margen (echarlo a mano sirve para no esperarlo). Lo que queda trabando la sala es el otro caso — el
      * que sigue registrado (emitter vivo, o todavía sin reapear) pero no va
      * a marcar "listo" nunca: pestaña de fondo dormida, alguien que dejó el
      * celular y se fue. Ahí startGame exige que TODOS los invitados estén
@@ -308,15 +393,16 @@ public class RoomService {
     }
 
     // Mismo TTL que RoomCleanupService.cleanupOldRooms (createdAt, no
-    // completedAt: la sala no guarda cuándo terminó la partida). Una sala
-    // COMPLETED sigue viva en la base hasta esa limpieza horaria, así que
-    // sin este chequeo un rejoin tardío la traía igual con su podio final
-    // en vez de avisar que ya expiró.
+    // completedAt: la sala no guarda cuándo terminó la partida).
+    //
+    // COMPLETED no cuenta como expirada: el cliente reconecta cada vez que
+    // vuelve de segundo plano, así que rechazarla echaba al Lobby a cualquiera
+    // que saliera un segundo de la app mirando el podio, y lo dejaba afuera de
+    // la revancha.
     private static final long ROOM_TTL_HOURS = 3;
 
     private boolean isExpired(Room room) {
-        return room.getStatus() == RoomStatus.COMPLETED
-                || room.getCreatedAt().isBefore(LocalDateTime.now().minusHours(ROOM_TTL_HOURS));
+        return room.getCreatedAt().isBefore(LocalDateTime.now().minusHours(ROOM_TTL_HOURS));
     }
 
     /**
@@ -338,16 +424,10 @@ public class RoomService {
 
         boolean wasReconnect = !player.isConnected();
         if (wasReconnect) {
-            player.setConnected(true);
-            playerRepository.save(player);
+            markConnected(player);
         }
 
-        RoomStateResponse response = RoomStateResponse.fromEntity(
-                room,
-                playerRepository.findByRoomId(room.getId()),
-                gridPhotoRepository.findByRoomId(room.getId()));
-
-        return new ReconnectResult(response, wasReconnect);
+        return new ReconnectResult(stateOf(room), wasReconnect);
     }
 
     public record ReconnectResult(RoomStateResponse state, boolean wasReconnect) {
