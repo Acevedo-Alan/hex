@@ -3,6 +3,7 @@ package com.hex.hex_backend.domain.dto;
 import com.hex.hex_backend.domain.entity.GridPhoto;
 import com.hex.hex_backend.domain.entity.Player;
 import com.hex.hex_backend.domain.entity.Room;
+import com.hex.hex_backend.domain.enums.GameMode;
 import com.hex.hex_backend.domain.enums.RoomStatus;
 import com.hex.hex_backend.domain.enums.ScanDifficulty;
 import lombok.Data;
@@ -30,6 +31,7 @@ public class RoomStateResponse {
     // recupera tal cual tras un refresh en vez de caer al default local.
     private ScanDifficulty difficulty;
     private boolean keepBestPhoto;
+    private GameMode gameMode;
 
     public static RoomStateResponse fromEntity(Room room, List<Player> players, List<GridPhoto> photos) {
         RoomStateResponse response = new RoomStateResponse();
@@ -54,6 +56,7 @@ public class RoomStateResponse {
         response.setHostPlayerId(room.getHostPlayerId());
         response.setDifficulty(room.getDifficulty());
         response.setKeepBestPhoto(room.isKeepBestPhoto());
+        response.setGameMode(room.getGameMode());
         return response;
     }
 }

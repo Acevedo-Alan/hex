@@ -8,6 +8,7 @@ import java.util.UUID;
 
 import org.hibernate.annotations.CreationTimestamp;
 
+import com.hex.hex_backend.domain.enums.GameMode;
 import com.hex.hex_backend.domain.enums.RoomStatus;
 import com.hex.hex_backend.domain.enums.ScanDifficulty;
 
@@ -53,7 +54,8 @@ public class Room {
 
     // Un target por casillero, no uno solo para toda la ronda — si no, el
     // jugador encuentra un objeto que matchea bien y saca la misma foto 9
-    // veces. La columna guarda un CSV plano ("#FF0000,#00FF00,...") en vez
+    // veces. (GameMode.SINGLE_COLOR guarda el mismo color 9 veces, así todo
+    // lo que lee un target por casillero funciona igual.) La columna guarda un CSV plano ("#FF0000,#00FF00,...") en vez
     // de una @ElementCollection con tabla aparte — con 9 valores fijos por
     // ronda no vale la pena la tabla hija extra, y el CSV es una columna
     // menos para migrar en un ddl-auto:update.
@@ -75,7 +77,7 @@ public class Room {
     // se reconecta a mitad de ronda y nunca vio la pantalla de ajustes tiene
     // que puntuar bajo el mismo régimen que el resto.
     //
-    // Las dos columnas son nullable a propósito, aunque el juego siempre les
+    // Las tres columnas son nullable a propósito, aunque el juego siempre les
     // dé un valor: con ddl-auto:update, agregar una columna NOT NULL sin
     // default a una tabla que ya tiene filas falla al arrancar. Las salas
     // viejas quedan con NULL y los getters de abajo lo normalizan.
@@ -92,6 +94,15 @@ public class Room {
     @Column(name = "keep_best_photo")
     @Getter(AccessLevel.NONE)
     private Boolean keepBestPhoto;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "game_mode", length = 16)
+    @Getter(AccessLevel.NONE)
+    private GameMode gameMode;
+
+    public GameMode getGameMode() {
+        return gameMode == null ? GameMode.CLASSIC : gameMode;
+    }
 
     public ScanDifficulty getDifficulty() {
         return difficulty == null ? ScanDifficulty.NORMAL : difficulty;

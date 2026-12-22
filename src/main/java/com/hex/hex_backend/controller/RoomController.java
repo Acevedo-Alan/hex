@@ -9,6 +9,7 @@ import com.hex.hex_backend.domain.dto.RoomStateResponse;
 import com.hex.hex_backend.domain.entity.Player;
 import com.hex.hex_backend.domain.entity.Room;
 import com.hex.hex_backend.domain.enums.RoomStatus;
+import com.hex.hex_backend.domain.enums.GameMode;
 import com.hex.hex_backend.domain.enums.ScanDifficulty;
 import com.hex.hex_backend.exception.InvalidRoomStateException;
 import com.hex.hex_backend.exception.RateLimitExceededException;
@@ -275,16 +276,17 @@ public ResponseEntity<SseEmitter> spectate(@PathVariable String roomCode, HttpSe
     public ResponseEntity<RoomStateResponse> startGame(@PathVariable String roomCode,
             @RequestParam UUID playerId,
             @RequestParam(required = false) Integer timeLimitMinutes,
-            // Los tres ajustes de AJUSTES.EXE viajan acá y no en el create:
+            // Los ajustes de AJUSTES.EXE viajan acá y no en el create:
             // el Host los puede tocar hasta el momento de arrancar. Todos
             // opcionales — un cliente viejo que no los manda deja los que ya
             // tenga la sala (ver RoomService.startGame).
             @RequestParam(required = false) ScanDifficulty difficulty,
             @RequestParam(required = false) Boolean keepBestPhoto,
+            @RequestParam(required = false) GameMode gameMode,
             HttpServletRequest httpRequest) {
         requireOwnership(httpRequest, playerId);
 
-        Room room = roomService.startGame(roomCode, playerId, timeLimitMinutes, difficulty, keepBestPhoto);
+        Room room = roomService.startGame(roomCode, playerId, timeLimitMinutes, difficulty, keepBestPhoto, gameMode);
         RoomStateResponse response = RoomStateResponse.fromEntity(
                 room,
                 playerRepository.findByRoomId(room.getId()),

@@ -7,6 +7,7 @@ import com.hex.hex_backend.domain.entity.GridPhoto;
 import com.hex.hex_backend.domain.entity.Player;
 import com.hex.hex_backend.domain.entity.Room;
 import com.hex.hex_backend.domain.enums.RoomStatus;
+import com.hex.hex_backend.domain.enums.GameMode;
 import com.hex.hex_backend.domain.enums.ScanDifficulty;
 import com.hex.hex_backend.exception.InvalidRoomStateException;
 import com.hex.hex_backend.exception.PhotoUploadFailedException;
@@ -93,7 +94,7 @@ public class RoomService {
 
 @Transactional
     public Room startGame(String roomCode, UUID requestingPlayerId, Integer timeLimitMinutes,
-            ScanDifficulty difficulty, Boolean keepBestPhoto) {
+            ScanDifficulty difficulty, Boolean keepBestPhoto, GameMode gameMode) {
         Room room = roomRepository.findByRoomCode(roomCode)
                 .orElseThrow(ResourceNotFoundException::new);
         
@@ -134,12 +135,19 @@ public class RoomService {
             if (keepBestPhoto != null) {
                 room.setKeepBestPhoto(keepBestPhoto);
             }
+            if (gameMode != null) {
+                room.setGameMode(gameMode);
+            }
 
             // 9 targets, uno por casillero — antes era un solo color para
             // toda la ronda, y bastaba con encontrar un objeto que matcheara
             // bien y sacarle la misma foto 9 veces. Con un color distinto
             // por foto, cada casillero obliga a salir a buscar de nuevo.
-            room.setTargetHexes(generateTargetPalette(9, room.getDifficulty()));
+            // SINGLE_COLOR vuelve a un solo color a pedido del Host, con la
+            // consigna de que sean 9 objetos distintos (ver GameMode).
+            room.setTargetHexes(room.getGameMode() == GameMode.SINGLE_COLOR
+                    ? java.util.Collections.nCopies(9, generateTargetPalette(1, room.getDifficulty()).get(0))
+                    : generateTargetPalette(9, room.getDifficulty()));
             // Elegido por el Host en AJUSTES.EXE (botones aditivos +5/+30/+1H,
             // tope 45 min) — ver resolveTimeLimitMinutes más arriba. Encontrar
             // un objeto nuevo para cada uno de los 9 colores es bastante más
