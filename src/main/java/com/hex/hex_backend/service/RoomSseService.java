@@ -1,5 +1,6 @@
 package com.hex.hex_backend.service;
 
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -109,6 +110,21 @@ public class RoomSseService {
                 removeEmitter(roomCode, playerId);
             }
         });
+    }
+
+    // Los proxies (Cloudflare incluido) cortan una conexión que pasa mucho rato
+    // sin datos, y un lobby quieto no emite nada. Un comentario SSE mantiene el
+    // stream vivo sin disparar ningún evento en el cliente.
+    @Scheduled(fixedRate = 20000)
+    public void heartbeat() {
+        roomEmitters.forEach((roomCode, emitters) -> emitters.forEach((playerId, emitter) -> {
+            try {
+                emitter.send(SseEmitter.event().comment("ping"));
+            } catch (IOException | IllegalStateException e) {
+                emitter.completeWithError(e);
+                removeEmitter(roomCode, playerId);
+            }
+        }));
     }
 
     private void removeEmitter(String roomCode, UUID playerId) {

@@ -58,12 +58,16 @@ public class RoomController {
     private final RateLimiterService rateLimiterService;
 
     /**
-     * IP real del jugador. Con el proxy de Vite en el medio, request.getRemoteAddr()
-     * siempre devuelve el IP del propio proceso de Vite (es Vite quien hace
-     * el request real al backend) — por eso primero miramos X-Forwarded-For,
-     * que el proxy solo agrega si tiene "xfwd: true" en su config.
+     * IP real del jugador. Con un proxy en el medio, request.getRemoteAddr()
+     * devuelve la IP del proxy. En producción el Worker de Cloudflare manda la
+     * IP del jugador en X-Client-IP; en desarrollo, el proxy de Vite la manda
+     * en X-Forwarded-For (solo si tiene "xfwd: true" en su config).
      */
     private String clientKey(HttpServletRequest request) {
+        String clientIp = request.getHeader("X-Client-IP");
+        if (clientIp != null && !clientIp.isBlank()) {
+            return clientIp.trim();
+        }
         String xff = request.getHeader("X-Forwarded-For");
         if (xff != null && !xff.isBlank()) {
             return xff.split(",")[0].trim();
@@ -164,7 +168,7 @@ public ResponseEntity<java.util.Map<String, Long>> getStats() {
 ResponseCookie cookie = ResponseCookie.from(SessionTokenService.COOKIE_NAME, sessionTokenService.issue(player.getId()))
         .httpOnly(true)
         .secure(true)
-        .sameSite("None")
+        .sameSite("Lax")
         .path("/api")
         .maxAge(java.time.Duration.ofHours(4))
         .build();

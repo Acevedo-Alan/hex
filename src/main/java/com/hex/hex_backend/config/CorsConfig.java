@@ -11,7 +11,7 @@ public class CorsConfig {
 
     // Viene de app.frontend-url (env var FRONTEND_URL). En local cae al
     // default de application.yml (http://localhost:5174); en producción
-    // Render la pisa con la URL real de Vercel.
+    // FRONTEND_URL la pisa con la URL real del Worker.
     @Value("${app.frontend-url}")
     private String frontendUrl;
 
@@ -27,9 +27,7 @@ public class CorsConfig {
                                 "http://192.168.*.*:*", "https://192.168.*.*:*",
                                 "http://10.*.*.*:*", "https://10.*.*.*:*",
                                 // Producción: el dominio real del frontend, desde la env var.
-                                frontendUrl,
-                                // Previews de Vercel (cada PR/branch genera un subdominio propio).
-                                "https://*.vercel.app")
+                                frontendUrl)
                         .allowedMethods("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
                         .allowCredentials(true);
             }
